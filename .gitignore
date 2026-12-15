@@ -1,0 +1,18 @@
+# dependencies
+node_modules
+.pnpm-store
+
+# next.js
+.next/
+next-env.d.ts
+
+# typescript
+*.tsbuildinfo
+
+# secrets
+.env
+.env.*
+op.env
+
+# misc
+.DS_Store
