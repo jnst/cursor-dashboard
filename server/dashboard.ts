@@ -14,6 +14,7 @@ import {
   parseGithubRepoUrl,
   toHttpsUrlOrNull,
 } from "~/lib/github-url";
+import { isActiveRunStatus } from "~/lib/resolve-agent-board-state";
 import {
   type CursorAgent,
   type CursorApiClient,
@@ -32,9 +33,9 @@ export const WINDOW_DAYS = 7;
 const MAX_AGENT_PAGES = 3;
 const MAX_DETAILED_AGENTS = 60;
 const RUN_FETCH_CONCURRENCY = 4;
-const RUNS_CACHE_TTL_MS = 10 * 60 * 1000;
+const IDLE_AGENT_RUNS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-interface CachedAgentRuns {
+export interface CachedAgentRuns {
   agentUpdatedAt: string;
   latestRunId: string | null;
   fetchedAtMs: number;
@@ -42,12 +43,14 @@ interface CachedAgentRuns {
 }
 
 export type RunsCache = Map<string, CachedAgentRuns>;
+export type MergedPullRequestCache = Map<string, GithubLookupResult>;
 
 interface BuildDashboardInput {
   cursorApi: CursorApiClient;
   githubToken: string | null;
   now: Date;
   runsCache: RunsCache;
+  mergedPullRequestCache: MergedPullRequestCache;
   fetchFn?: typeof fetch;
 }
 
@@ -56,6 +59,7 @@ export const buildDashboard = async ({
   githubToken,
   now,
   runsCache,
+  mergedPullRequestCache,
   fetchFn = fetch,
 }: BuildDashboardInput): Promise<DashboardData> => {
   const windowStart = subDays(now, WINDOW_DAYS);
@@ -87,6 +91,7 @@ export const buildDashboard = async ({
     await fetchGithubResults({
       githubToken,
       branches: cursorBranches,
+      mergedPullRequestCache,
       fetchFn,
     });
 
@@ -254,7 +259,11 @@ const canReuseCachedRuns = ({
   agent.status !== "ACTIVE" &&
   cached.agentUpdatedAt === agent.updatedAt &&
   cached.latestRunId === agent.latestRunId &&
-  now.getTime() - cached.fetchedAtMs < RUNS_CACHE_TTL_MS;
+  !hasActiveRun(cached.runsNewestFirst) &&
+  now.getTime() - cached.fetchedAtMs < IDLE_AGENT_RUNS_CACHE_TTL_MS;
+
+const hasActiveRun = (runs: CursorRun[]): boolean =>
+  runs.some((run) => isActiveRunStatus(run.status));
 
 const pruneRunsCache = ({
   runsCache,
@@ -272,10 +281,12 @@ const pruneRunsCache = ({
 const fetchGithubResults = async ({
   githubToken,
   branches,
+  mergedPullRequestCache,
   fetchFn,
 }: {
   githubToken: string | null;
   branches: CursorGitBranch[];
+  mergedPullRequestCache: MergedPullRequestCache;
   fetchFn: typeof fetch;
 }): Promise<{
   github: GithubConnection;
@@ -294,7 +305,14 @@ const fetchGithubResults = async ({
   const lookupsByKey = new Map<string, GithubLookup>();
   for (const branch of branches) {
     const keyed = toGithubLookup(branch);
-    if (keyed) lookupsByKey.set(keyed.key, keyed.lookup);
+    if (!keyed) continue;
+    const cachedResult = mergedPullRequestCache.get(keyed.key);
+    if (cachedResult) resultsByKey.set(keyed.key, cachedResult);
+    else lookupsByKey.set(keyed.key, keyed.lookup);
+  }
+  const keysInUse = new Set([...resultsByKey.keys(), ...lookupsByKey.keys()]);
+  for (const key of mergedPullRequestCache.keys()) {
+    if (!keysInUse.has(key)) mergedPullRequestCache.delete(key);
   }
   const keys = [...lookupsByKey.keys()];
   if (keys.length === 0) {
@@ -313,7 +331,11 @@ const fetchGithubResults = async ({
     });
     results.forEach((result, index) => {
       const key = keys[index];
-      if (key) resultsByKey.set(key, result);
+      if (!key) return;
+      resultsByKey.set(key, result);
+      if (result.pullRequest?.state === "MERGED") {
+        mergedPullRequestCache.set(key, result);
+      }
     });
   } catch (error) {
     if (!(error instanceof GithubApiError)) throw error;

@@ -1,4 +1,5 @@
 import { formatClock } from "~/lib/format";
+import { AUTO_REFRESH_INTERVAL_MINUTES } from "~/lib/refresh-policy";
 
 interface DashboardHeaderProps {
   generatedAt: Date | null;
@@ -26,7 +27,8 @@ export function DashboardHeader({
       <div className="header__actions">
         {generatedAt && (
           <span className="header__updated">
-            {formatClock(generatedAt)} 時点 ・ 1 分ごとに自動更新
+            {formatClock(generatedAt)} 時点 ・ {AUTO_REFRESH_INTERVAL_MINUTES}{" "}
+            分ごとに自動更新
           </span>
         )}
         <button

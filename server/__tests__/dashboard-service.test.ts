@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DashboardData } from "~/lib/dashboard-types";
 import type { CursorRunDetail } from "../cursor-api";
+import type { PersistedCaches } from "../persisted-caches";
 
-const { buildDashboardMock, getRunMock, envMock } = vi.hoisted(() => ({
-  buildDashboardMock: vi.fn(),
-  getRunMock: vi.fn(),
-  envMock: { cloudAgentsApiKey: null as string | null },
-}));
+const { buildDashboardMock, getRunMock, envMock, writeCachesMock, fakeFile } =
+  vi.hoisted(() => ({
+    writeCachesMock: vi.fn(),
+    fakeFile: { content: null as PersistedCaches | null },
+    buildDashboardMock: vi.fn(),
+    getRunMock: vi.fn(),
+    envMock: { cloudAgentsApiKey: null as string | null },
+  }));
 
 vi.mock("../dashboard", () => ({
   WINDOW_DAYS: 7,
@@ -15,6 +19,15 @@ vi.mock("../dashboard", () => ({
 vi.mock("../cursor-api", () => ({
   createCursorApiClient: () => ({ getRun: getRunMock }),
 }));
+vi.mock("../persisted-caches", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../persisted-caches")>();
+  return {
+    ...original,
+    readCachesOrEmpty: async () =>
+      fakeFile.content ?? original.createEmptyCaches(),
+    writeCachesAtomically: writeCachesMock,
+  };
+});
 vi.mock("../env", () => ({
   getServerEnv: () => ({
     cloudAgentsApiKey: envMock.cloudAgentsApiKey,
@@ -25,6 +38,9 @@ vi.mock("../env", () => ({
 
 const NOW = new Date("2026-11-14T03:00:00.000Z");
 const laterBy = (ms: number) => new Date(NOW.getTime() + ms);
+
+const automatic = (now: Date) => ({ now, isManualRefresh: false });
+const manual = (now: Date) => ({ now, isManualRefresh: true });
 
 const createDashboard = (generatedAt: Date): DashboardData => ({
   source: "live",
@@ -48,14 +64,24 @@ const createRunDetail = (
   ...overrides,
 });
 
-const loadServiceWithEmptyCache = async () => {
+const restartServiceKeepingFile = async () => {
   vi.resetModules();
   return import("../dashboard-service");
+};
+
+const loadServiceWithEmptyCache = async () => {
+  fakeFile.content = null;
+  return restartServiceKeepingFile();
 };
 
 beforeEach(() => {
   vi.clearAllMocks();
   envMock.cloudAgentsApiKey = "test-key";
+  writeCachesMock.mockImplementation(
+    async ({ caches }: { caches: PersistedCaches }) => {
+      fakeFile.content = structuredClone(caches);
+    },
+  );
   buildDashboardMock.mockImplementation(async ({ now }: { now: Date }) =>
     createDashboard(now),
   );
@@ -66,7 +92,7 @@ describe("loadDashboard", () => {
     envMock.cloudAgentsApiKey = null;
     const { loadDashboard } = await loadServiceWithEmptyCache();
 
-    const dashboard = await loadDashboard({ now: NOW });
+    const dashboard = await loadDashboard(automatic(NOW));
 
     expect(dashboard.source).toBe("sample");
     expect(buildDashboardMock).not.toHaveBeenCalled();
@@ -75,7 +101,7 @@ describe("loadDashboard", () => {
   it("API キーがあるときは、実データを組み立てて返す", async () => {
     const { loadDashboard } = await loadServiceWithEmptyCache();
 
-    const dashboard = await loadDashboard({ now: NOW });
+    const dashboard = await loadDashboard(automatic(NOW));
 
     expect(dashboard).toEqual(createDashboard(NOW));
     expect(buildDashboardMock).toHaveBeenCalledWith(
@@ -83,32 +109,68 @@ describe("loadDashboard", () => {
     );
   });
 
-  it("前回の取得から 15 秒たつ直前までは、前回の結果を返して Cursor を呼ばない", async () => {
+  it("自動更新では、前回の取得から 4 分 30 秒たつ直前まで前回の結果を返す", async () => {
     const { loadDashboard } = await loadServiceWithEmptyCache();
-    await loadDashboard({ now: NOW });
+    await loadDashboard(automatic(NOW));
 
-    const dashboard = await loadDashboard({ now: laterBy(14_999) });
+    const dashboard = await loadDashboard(automatic(laterBy(269_999)));
 
     expect(dashboard).toEqual(createDashboard(NOW));
     expect(buildDashboardMock).toHaveBeenCalledTimes(1);
   });
 
-  it("前回の取得から 15 秒たったら、取得し直す", async () => {
+  it("5 分ごとの自動更新が少し早く届いても、取得し直す", async () => {
     const { loadDashboard } = await loadServiceWithEmptyCache();
-    await loadDashboard({ now: NOW });
+    await loadDashboard(automatic(NOW));
+    const slightlyBeforeFiveMinutes = laterBy(5 * 60_000 - 20);
 
-    const dashboard = await loadDashboard({ now: laterBy(15_000) });
+    const dashboard = await loadDashboard(automatic(slightlyBeforeFiveMinutes));
 
+    expect(dashboard).toEqual(createDashboard(slightlyBeforeFiveMinutes));
+  });
+
+  it("手動の更新では、15 秒たっていれば取得し直す", async () => {
+    const { loadDashboard } = await loadServiceWithEmptyCache();
+    await loadDashboard(automatic(NOW));
+
+    await loadDashboard(manual(laterBy(14_999)));
+    expect(buildDashboardMock).toHaveBeenCalledTimes(1);
+
+    const dashboard = await loadDashboard(manual(laterBy(15_000)));
     expect(dashboard).toEqual(createDashboard(laterBy(15_000)));
-    expect(buildDashboardMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("サーバーを再起動しても、保存した結果が新しければ Cursor を呼ばない", async () => {
+    const beforeRestart = await loadServiceWithEmptyCache();
+    await beforeRestart.loadDashboard(automatic(NOW));
+    const afterRestart = await restartServiceKeepingFile();
+
+    const dashboard = await afterRestart.loadDashboard(
+      automatic(laterBy(60_000)),
+    );
+
+    expect(dashboard).toEqual(createDashboard(NOW));
+    expect(buildDashboardMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("保存に失敗しても、取得した結果は返す", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    writeCachesMock.mockRejectedValueOnce(new Error("disk full"));
+    const { loadDashboard } = await loadServiceWithEmptyCache();
+
+    await expect(loadDashboard(automatic(NOW))).resolves.toEqual(
+      createDashboard(NOW),
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 
   it("取得中に重ねて要求が来たときは、1 回の取得にまとめる", async () => {
     const { loadDashboard } = await loadServiceWithEmptyCache();
 
     const [first, second] = await Promise.all([
-      loadDashboard({ now: NOW }),
-      loadDashboard({ now: laterBy(1) }),
+      loadDashboard(automatic(NOW)),
+      loadDashboard(automatic(laterBy(1))),
     ]);
 
     expect(buildDashboardMock).toHaveBeenCalledTimes(1);
@@ -119,8 +181,8 @@ describe("loadDashboard", () => {
     const { loadDashboard } = await loadServiceWithEmptyCache();
     buildDashboardMock.mockRejectedValueOnce(new Error("boom"));
 
-    await expect(loadDashboard({ now: NOW })).rejects.toThrow("boom");
-    const dashboard = await loadDashboard({ now: laterBy(1) });
+    await expect(loadDashboard(automatic(NOW))).rejects.toThrow("boom");
+    const dashboard = await loadDashboard(automatic(laterBy(1)));
 
     expect(dashboard).toEqual(createDashboard(laterBy(1)));
   });
@@ -180,6 +242,18 @@ describe("loadRunDetail", () => {
       expect(getRunMock).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("サーバーを再起動しても、終了した run の詳細は Cursor を呼ばずに返す", async () => {
+    getRunMock.mockResolvedValue(createRunDetail());
+    const beforeRestart = await loadServiceWithEmptyCache();
+    await beforeRestart.loadRunDetail(input);
+    const afterRestart = await restartServiceKeepingFile();
+
+    const detail = await afterRestart.loadRunDetail(input);
+
+    expect(detail?.result).toBe("完了しました");
+    expect(getRunMock).toHaveBeenCalledTimes(1);
+  });
 
   it("実行中の run は内容が変わるので、毎回 Cursor から取得する", async () => {
     getRunMock.mockResolvedValue(createRunDetail({ status: "RUNNING" }));

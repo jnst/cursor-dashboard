@@ -6,7 +6,11 @@ import {
   CursorApiError,
   type CursorRun,
 } from "../cursor-api";
-import { buildDashboard, type RunsCache } from "../dashboard";
+import {
+  buildDashboard,
+  type MergedPullRequestCache,
+  type RunsCache,
+} from "../dashboard";
 
 const NOW = new Date("2026-11-14T03:00:00.000Z");
 const WINDOW_START = "2026-11-07T03:00:00.000Z";
@@ -38,6 +42,7 @@ interface Setup {
   githubToken?: string | null;
   githubResponse?: Response;
   runsCache?: RunsCache;
+  mergedPullRequestCache?: MergedPullRequestCache;
   now?: Date;
 }
 
@@ -47,6 +52,7 @@ const setup = ({
   githubToken = null,
   githubResponse,
   runsCache = new Map(),
+  mergedPullRequestCache = new Map(),
   now = NOW,
 }: Setup = {}) => {
   const queue = [...pages];
@@ -74,6 +80,7 @@ const setup = ({
       githubToken,
       now,
       runsCache,
+      mergedPullRequestCache,
       fetchFn: fetchFn as unknown as typeof fetch,
     });
   return { build, cursorApi, fetchFn, runsCache };
@@ -416,9 +423,9 @@ describe("buildDashboard", () => {
       ["新しい run が始まった", createAgent({ latestRunId: "run-2" }), NOW],
       ["エージェントが動いている", createAgent({ status: "ACTIVE" }), NOW],
       [
-        "前回の取得から 10 分たった",
+        "前回の取得から 24 時間たった",
         createAgent(),
-        new Date(NOW.getTime() + 10 * 60_000),
+        new Date(NOW.getTime() + 24 * 60 * 60_000),
       ],
     ])("%sときは、run を取得し直す", async (_label, agent, now) => {
       const runsCache: RunsCache = new Map();
@@ -434,17 +441,31 @@ describe("buildDashboard", () => {
       expect(second.cursorApi.listRunsNewestFirst).toHaveBeenCalledTimes(1);
     });
 
-    it("前回の取得から 10 分たつ直前までは、run を使い回す", async () => {
+    it("前回の取得から 24 時間たつ直前までは、run を使い回す", async () => {
       const runsCache: RunsCache = new Map();
       await setup({ runsCache }).build();
       const second = setup({
         runsCache,
-        now: new Date(NOW.getTime() + 10 * 60_000 - 1),
+        now: new Date(NOW.getTime() + 24 * 60 * 60_000 - 1),
       });
 
       await second.build();
 
       expect(second.cursorApi.listRunsNewestFirst).not.toHaveBeenCalled();
+    });
+
+    it("実行中のまま覚えた run は、エージェントの更新日時が同じでも取得し直す", async () => {
+      const runsCache: RunsCache = new Map();
+      await setup({
+        runsCache,
+        runsByAgentId: { "bc-1": [createRun({ status: "RUNNING" })] },
+      }).build();
+      const second = setup({ runsCache });
+
+      const dashboard = await second.build();
+
+      expect(second.cursorApi.listRunsNewestFirst).toHaveBeenCalledTimes(1);
+      expect(dashboard.agents[0]?.runsNewestFirst[0]?.status).toBe("FINISHED");
     });
 
     it("対象から外れたエージェントの run は、覚えておかない", async () => {
@@ -768,6 +789,61 @@ describe("buildDashboard", () => {
         }),
         { ...otherBranch, pullRequest: null, nonMergeCommits: null },
       ]);
+    });
+
+    it("マージ済みの PR は変わらないので、次からは GitHub に問い合わせない", async () => {
+      const mergedPullRequestCache: MergedPullRequestCache = new Map();
+      const input = {
+        githubToken: "test-token",
+        mergedPullRequestCache,
+        runsByAgentId: { "bc-1": [createRun({ branches: [PR_BRANCH] })] },
+      };
+      const firstDashboard = await setup({
+        ...input,
+        githubResponse: createPullRequestResponse(),
+      }).build();
+      const second = setup(input);
+
+      const secondDashboard = await second.build();
+
+      expect(second.fetchFn).not.toHaveBeenCalled();
+      expect(secondDashboard).toEqual(firstDashboard);
+    });
+
+    it("オープンの PR は変わりうるので、毎回 GitHub に問い合わせる", async () => {
+      const mergedPullRequestCache: MergedPullRequestCache = new Map();
+      const response = await createPullRequestResponse().json();
+      response.data.item0.pullRequest.state = "OPEN";
+      const input = {
+        githubToken: "test-token",
+        mergedPullRequestCache,
+        githubResponse: Response.json(response),
+        runsByAgentId: { "bc-1": [createRun({ branches: [PR_BRANCH] })] },
+      };
+      await setup(input).build();
+      const second = setup(input);
+
+      await second.build();
+
+      expect(second.fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("対象から外れたマージ済みの PR は、覚えておかない", async () => {
+      const mergedPullRequestCache: MergedPullRequestCache = new Map();
+      await setup({
+        githubToken: "test-token",
+        mergedPullRequestCache,
+        githubResponse: createPullRequestResponse(),
+        runsByAgentId: { "bc-1": [createRun({ branches: [PR_BRANCH] })] },
+      }).build();
+      expect(mergedPullRequestCache.size).toBe(1);
+
+      await setup({
+        githubToken: "test-token",
+        mergedPullRequestCache,
+      }).build();
+
+      expect(mergedPullRequestCache.size).toBe(0);
     });
 
     it("すべての PR を取得できたときは、数字が少なく出ている可能性を知らせない", async () => {

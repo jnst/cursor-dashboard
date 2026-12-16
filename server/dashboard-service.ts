@@ -1,11 +1,18 @@
 import "server-only";
 import type { DashboardData, RunDetail } from "~/lib/dashboard-types";
+import { CACHE_TTL_EXPIRING_BEFORE_NEXT_AUTO_REFRESH_MS } from "~/lib/refresh-policy";
 import { type CursorApiClient, createCursorApiClient } from "./cursor-api";
-import { buildDashboard, type RunsCache } from "./dashboard";
+import { buildDashboard } from "./dashboard";
 import { getServerEnv } from "./env";
+import {
+  type PersistedCaches,
+  readCachesOrEmpty,
+  resolveCacheFilePathPerCredentials,
+  writeCachesAtomically,
+} from "./persisted-caches";
 import { buildSampleDashboard, buildSampleRunDetail } from "./sample-data";
 
-const DASHBOARD_CACHE_TTL_MS = 15_000;
+const MIN_MANUAL_REFRESH_INTERVAL_MS = 15_000;
 const MAX_CACHED_RUN_DETAILS = 300;
 const ENDED_RUN_STATUSES = new Set([
   "FINISHED",
@@ -14,33 +21,44 @@ const ENDED_RUN_STATUSES = new Set([
   "EXPIRED",
 ]);
 
-const runsCache: RunsCache = new Map();
-const runDetailCache = new Map<string, RunDetail>();
-let cachedDashboard: { expiresAtMs: number; data: DashboardData } | null = null;
+let cachesLoadedOnce: Promise<PersistedCaches> | null = null;
+let previousWrite: Promise<void> = Promise.resolve();
 let inFlightDashboard: Promise<DashboardData> | null = null;
 
 export const loadDashboard = async ({
   now,
+  isManualRefresh,
 }: {
   now: Date;
+  isManualRefresh: boolean;
 }): Promise<DashboardData> => {
   const cursorApi = createClientFromEnv();
   if (!cursorApi) return buildSampleDashboard({ now });
 
-  if (cachedDashboard && cachedDashboard.expiresAtMs > now.getTime()) {
-    return cachedDashboard.data;
+  const caches = await loadCaches();
+  const reusableAgeMs = isManualRefresh
+    ? MIN_MANUAL_REFRESH_INTERVAL_MS
+    : CACHE_TTL_EXPIRING_BEFORE_NEXT_AUTO_REFRESH_MS;
+  if (
+    caches.latestDashboard &&
+    isYoungerThan({
+      fetchedAtMs: caches.latestDashboard.fetchedAtMs,
+      now,
+      maxAgeMs: reusableAgeMs,
+    })
+  ) {
+    return caches.latestDashboard.data;
   }
   inFlightDashboard ??= buildDashboard({
     cursorApi,
     githubToken: getServerEnv().githubToken,
     now,
-    runsCache,
+    runsCache: caches.runsCache,
+    mergedPullRequestCache: caches.mergedPullRequestCache,
   })
-    .then((data) => {
-      cachedDashboard = {
-        expiresAtMs: now.getTime() + DASHBOARD_CACHE_TTL_MS,
-        data,
-      };
+    .then(async (data) => {
+      caches.latestDashboard = { fetchedAtMs: now.getTime(), data };
+      await persistCachesBestEffort(caches);
       return data;
     })
     .finally(() => {
@@ -62,7 +80,8 @@ export const loadRunDetail = async ({
   if (!cursorApi) return buildSampleRunDetail({ agentId, runId, now });
 
   const cacheKey = `${agentId}/${runId}`;
-  const cached = runDetailCache.get(cacheKey);
+  const caches = await loadCaches();
+  const cached = caches.endedRunDetailCache.get(cacheKey);
   if (cached) return cached;
 
   const run = await cursorApi.getRun({ agentId, runId });
@@ -76,13 +95,55 @@ export const loadRunDetail = async ({
   };
   const isImmutable = ENDED_RUN_STATUSES.has(detail.status);
   if (isImmutable) {
-    runDetailCache.set(cacheKey, detail);
-    evictOldestRunDetailOverLimit();
+    caches.endedRunDetailCache.set(cacheKey, detail);
+    evictOldestRunDetailOverLimit(caches.endedRunDetailCache);
+    await persistCachesBestEffort(caches);
   }
   return detail;
 };
 
-const evictOldestRunDetailOverLimit = (): void => {
+const isYoungerThan = ({
+  fetchedAtMs,
+  now,
+  maxAgeMs,
+}: {
+  fetchedAtMs: number;
+  now: Date;
+  maxAgeMs: number;
+}): boolean => {
+  const ageMs = now.getTime() - fetchedAtMs;
+  return ageMs >= 0 && ageMs < maxAgeMs;
+};
+
+const loadCaches = (): Promise<PersistedCaches> => {
+  cachesLoadedOnce ??= readCachesOrEmpty(resolveCacheFilePath());
+  return cachesLoadedOnce;
+};
+
+const persistCachesBestEffort = (caches: PersistedCaches): Promise<void> => {
+  previousWrite = previousWrite
+    .then(() =>
+      writeCachesAtomically({ filePath: resolveCacheFilePath(), caches }),
+    )
+    .catch((error: unknown) => {
+      console.warn("Failed to persist dashboard caches", error);
+    });
+  return previousWrite;
+};
+
+const resolveCacheFilePath = (): string => {
+  const { cloudAgentsApiKey, cloudAgentsApiBaseUrlOverride, githubToken } =
+    getServerEnv();
+  return resolveCacheFilePathPerCredentials([
+    cloudAgentsApiKey,
+    cloudAgentsApiBaseUrlOverride,
+    githubToken,
+  ]);
+};
+
+const evictOldestRunDetailOverLimit = (
+  runDetailCache: Map<string, RunDetail>,
+): void => {
   const oldestKey = runDetailCache.keys().next().value;
   if (runDetailCache.size > MAX_CACHED_RUN_DETAILS && oldestKey) {
     runDetailCache.delete(oldestKey);

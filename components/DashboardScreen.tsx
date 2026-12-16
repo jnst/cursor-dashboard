@@ -25,13 +25,13 @@ const TODAY_INDEX = OUTPUT_DAY_COUNT - 1;
 
 export function DashboardScreen() {
   const now = useNow({ intervalMs: NOW_INTERVAL_MS });
-  const { data, isPending, isError, error, isFetching, refetch } =
+  const { data, isPending, isError, error, isFetching, refreshManually } =
     useDashboard();
   const errorCode = error instanceof ApiRequestError ? error.code : null;
 
   const handleRefresh = useCallback(() => {
-    void refetch();
-  }, [refetch]);
+    void refreshManually();
+  }, [refreshManually]);
 
   return (
     <main className="page">

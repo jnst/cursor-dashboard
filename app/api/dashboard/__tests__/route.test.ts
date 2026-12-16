@@ -10,6 +10,9 @@ vi.mock("~/server/dashboard-service", () => ({
   loadDashboard: loadDashboardMock,
 }));
 
+const createRequest = (query = "") =>
+  new Request(`http://localhost/api/dashboard${query}`);
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -19,12 +22,29 @@ describe("GET /api/dashboard", () => {
     const data = { source: "sample", agents: [] };
     loadDashboardMock.mockResolvedValue(data);
 
-    const response = await GET();
+    const response = await GET(createRequest());
 
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
     await expect(response.json()).resolves.toEqual(data);
   });
+
+  it.each([
+    ["", false],
+    ["?manualRefresh=true", true],
+  ])(
+    "クエリが「%s」のとき、手動の更新かどうかを %s として伝える",
+    async (query, isManualRefresh) => {
+      loadDashboardMock.mockResolvedValue({});
+
+      await GET(createRequest(query));
+
+      expect(loadDashboardMock).toHaveBeenCalledWith({
+        now: expect.any(Date),
+        isManualRefresh,
+      });
+    },
+  );
 
   it.each([
     ["API キーが拒否された", "unauthorized", 502, "cursor_unauthorized"],
@@ -35,7 +55,7 @@ describe("GET /api/dashboard", () => {
     async (_label, kind, httpStatus, code) => {
       loadDashboardMock.mockRejectedValue(new CursorApiError(kind));
 
-      const response = await GET();
+      const response = await GET(createRequest());
 
       expect(response.status).toBe(httpStatus);
       expect(response.headers.get("Cache-Control")).toBe("private, no-store");
@@ -46,6 +66,6 @@ describe("GET /api/dashboard", () => {
   it("想定していない失敗は、握りつぶさずに呼び出し元に伝える", async () => {
     loadDashboardMock.mockRejectedValue(new Error("boom"));
 
-    await expect(GET()).rejects.toThrow("boom");
+    await expect(GET(createRequest())).rejects.toThrow("boom");
   });
 });

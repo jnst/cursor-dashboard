@@ -21,6 +21,9 @@ export class ApiRequestError extends Error {
 export const fetchDashboard = (): Promise<DashboardData> =>
   requestJson<DashboardData>("/api/dashboard");
 
+export const fetchDashboardByManualRefresh = (): Promise<DashboardData> =>
+  requestJson<DashboardData>("/api/dashboard?manualRefresh=true");
+
 export const fetchRunDetail = ({
   agentId,
   runId,
