@@ -127,12 +127,6 @@ function DashboardContent({ data, now, refetchError }: DashboardContentProps) {
         now={now}
         onSelectDay={setSelectedDayIndex}
       />
-      <AgentBoard
-        board={board}
-        now={now}
-        selectedAgentId={selectedAgent?.id ?? null}
-        onSelectAgent={handleSelectAgent}
-      />
       {timeline && selectedDay && (
         <DayTimelineSection
           timeline={timeline}
@@ -141,6 +135,12 @@ function DashboardContent({ data, now, refetchError }: DashboardContentProps) {
           onSelectRun={setSelection}
         />
       )}
+      <AgentBoard
+        board={board}
+        now={now}
+        selectedAgentId={selectedAgent?.id ?? null}
+        onSelectAgent={handleSelectAgent}
+      />
       {selectedAgent && (
         <AgentDetailPanel
           key={selectedAgent.id}
